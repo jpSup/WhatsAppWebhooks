@@ -1,0 +1,368 @@
+import { NextRequest, NextResponse } from "next/server";
+import {
+  verifyWebhookSignature,
+  logWebhookData,
+  createWebhookResponse,
+} from "../../../utils/webhook-helpers";
+import {
+  WhatsAppWebhookPayload,
+  WhatsAppMessage,
+  WhatsAppContact,
+} from "../../../types/whatsapp";
+import {
+  sendWelcomeMessage,
+  sendPersonalizedGreeting,
+  sendWhatsAppMessage,
+} from "../../../utils/whatsapp-api";
+import {
+  getUserState,
+  createUserState,
+  setAwaitingName,
+  setUserName,
+  updateUserState,
+} from "../../../utils/user-state";
+import { generateWhatsAppAIResponse } from "../../../utils/whatsapp-ai";
+import {
+  generateContextualResponse,
+  getFallbackResponse,
+  checkLLMHealth,
+} from "../../../utils/llm-service";
+import {
+  getEnhancedUserState,
+  updateEnhancedUserState,
+  addToConversationHistory,
+  setEnhancedUserName,
+  getConversationContext,
+} from "../../../utils/enhanced-user-state";
+import { generateWhatsAppAIResponse, extractName } from "../../../utils/whatsapp-ai";
+} from "web/utils/user-state";
+
+// WhatsApp webhook verification token (set in environment variables)
+const VERIFY_TOKEN = process.env.WHATSAPP_VERIFY_TOKEN;
+const WEBHOOK_SECRET = process.env.WHATSAPP_WEBHOOK_SECRET;
+
+export async function GET(request: NextRequest) {
+  const { searchParams } = new URL(request.url);
+
+  // Parse the query params
+  const mode = searchParams.get("hub.mode");
+  const token = searchParams.get("hub.verify_token");
+  const challenge = searchParams.get("hub.challenge");
+
+  console.log("🔍 Webhook verification attempt:", {
+    mode,
+    token,
+    challenge,
+    expectedToken: VERIFY_TOKEN,
+    tokensMatch: token === VERIFY_TOKEN,
+  });
+
+  // Verify webhook setup
+  if (mode === "subscribe" && token === VERIFY_TOKEN) {
+    console.log("✅ Webhook verified successfully!");
+    // Return the challenge as plain text with explicit content type
+    return new NextResponse(challenge, {
+      status: 200,
+      headers: {
+        "Content-Type": "text/plain",
+      },
+    });
+  } else {
+    console.error(
+      "❌ Failed validation. Make sure the validation tokens match."
+    );
+    console.error("Expected token:", VERIFY_TOKEN);
+    console.error("Received token:", token);
+    console.error("Mode:", mode);
+    return new NextResponse("Forbidden", { status: 403 });
+  }
+}
+
+export async function POST(request: NextRequest) {
+  try {
+    const body = await request.text();
+
+    // Skip signature verification if no secret is configured (development mode)
+    if (WEBHOOK_SECRET && WEBHOOK_SECRET !== "your_webhook_secret_here") {
+      const signature = request.headers.get("x-hub-signature-256");
+      if (!signature) {
+        logWebhookData("Missing signature but secret is configured", "error");
+        return NextResponse.json(
+          createWebhookResponse(false, "Unauthorized - Missing signature"),
+          { status: 401 }
+        );
+      }
+
+      if (!verifyWebhookSignature(body, signature, WEBHOOK_SECRET)) {
+        logWebhookData("Invalid signature", "error");
+        return NextResponse.json(
+          createWebhookResponse(false, "Unauthorized - Invalid signature"),
+          { status: 401 }
+        );
+      }
+      logWebhookData("✅ Webhook signature verified", "info");
+    } else {
+      logWebhookData(
+        "⚠️ Webhook signature verification skipped (development mode)",
+        "warn"
+      );
+    }
+
+    const data: WhatsAppWebhookPayload = JSON.parse(body);
+
+    // Log the incoming webhook data
+    logWebhookData(`📨 Webhook received: ${JSON.stringify(data, null, 2)}`);
+
+    // Process webhook data
+    if (data.object === "whatsapp_business_account") {
+      data.entry?.forEach((entry) => {
+        entry.changes?.forEach((change) => {
+          if (change.field === "messages") {
+            const messages = change.value?.messages || [];
+            const contacts = change.value?.contacts || [];
+
+            messages.forEach((message) => {
+              logWebhookData(
+                `📱 Message received: ${JSON.stringify({
+                  from: message.from,
+                  id: message.id,
+                  type: message.type,
+                  timestamp: message.timestamp,
+                  text: message.text?.body,
+                })}`
+              );
+
+              // Add your message processing logic here
+              processWhatsAppMessage(message, contacts);
+            });
+          }
+        });
+      });
+    }
+
+    return NextResponse.json(
+      createWebhookResponse(true, "Webhook processed successfully")
+    );
+  } catch (error) {
+    logWebhookData(`💥 Error processing webhook: ${error}`, "error");
+    return NextResponse.json(
+      createWebhookResponse(false, "Internal Server Error"),
+      { status: 500 }
+    );
+  }
+}
+
+// Helper function to process WhatsApp messages
+async function processWhatsAppMessage(
+  message: WhatsAppMessage,
+  contacts: WhatsAppContact[]
+) {
+  // Find the contact information
+  const contact = contacts.find((c) => c.wa_id === message.from);
+
+  // Log user details
+  logWebhookData(
+    `👤 User Details: ${JSON.stringify({
+      phoneNumber: message.from,
+      whatsappId: contact?.wa_id,
+      profileName: contact?.profile?.name || "Not provided",
+      messageType: message.type,
+      messageId: message.id,
+      timestamp: message.timestamp,
+    })}`
+  );
+
+  // Get or create user state
+  let userState = getUserState(message.from);
+  if (!userState) {
+    userState = createUserState(message.from);
+  }
+
+  // Handle different message types and conversation flow
+  if (message.type === "text") {
+    await handleConversationalFlow(message, userState, contact);
+  } else {
+    // For non-text messages, just log and update state
+    logWebhookData(
+      `📎 Received ${message.type} message from ${
+        contact?.profile?.name || message.from
+      }`
+    );
+    updateUserState(message.from, {});
+  }
+}
+
+// Enhanced conversational flow with LLM integration
+async function handleConversationalFlow(
+  message: WhatsAppMessage,
+  userState: any,
+  contact: WhatsAppContact | undefined
+) {
+  const userMessage = message.text?.body?.trim() || "";
+  const phoneNumber = message.from;
+
+  logWebhookData(
+    `💬 Conversation Flow - Stage: ${userState.conversationStage}, Message: "${userMessage}"`
+  );
+
+  // Get enhanced user state with conversation history
+  const enhancedUser = getEnhancedUserState(phoneNumber);
+  
+  // Update basic profile info from WhatsApp
+  if (contact?.profile?.name && !enhancedUser.profileName) {
+    updateEnhancedUserState(phoneNumber, {
+      profileName: contact.profile.name,
+      whatsappId: contact.wa_id
+    });
+  }
+
+  // Add user message to conversation history
+  addToConversationHistory(phoneNumber, 'user', userMessage);
+
+  // Handle conversation based on stage
+  let responseMessage = "";
+  let shouldUpdateStage = false;
+
+  switch (enhancedUser.conversationStage) {
+    case 'new':
+      // First time user - send welcome and ask for name
+      logWebhookData(`🎉 New user detected: ${phoneNumber}`);
+      responseMessage = `👋 Welcome! Thank you for reaching out to us.
+
+I'm here to help you get started. To provide you with personalized assistance, could you please tell me your name?`;
+      
+      updateEnhancedUserState(phoneNumber, {
+        conversationStage: 'awaiting_name'
+      });
+      break;
+
+    case 'awaiting_name':
+      // User provided their name
+      const nameMatch = userMessage.match(/(?:my name is|i'm|i am|call me)\s+([a-zA-Z\s]+)/i) || 
+                       userMessage.match(/^([A-Z][a-zA-Z\s]{1,30})$/);
+      
+      let extractedName = nameMatch ? nameMatch[1].trim() : userMessage.trim();
+      
+      // Simple validation - if it looks like a name
+      if (extractedName.length > 0 && extractedName.length < 50 && 
+          /^[a-zA-Z\s]+$/.test(extractedName)) {
+        
+        logWebhookData(`👤 Name extracted: "${extractedName}" for ${phoneNumber}`);
+        
+        setEnhancedUserName(phoneNumber, extractedName);
+        responseMessage = `Hi ${extractedName}! 🎉 
+
+Nice to meet you! I'm now connected to an AI assistant that can help answer your questions and have conversations with you. What can I help you with today?`;
+        
+      } else {
+        responseMessage = `I'd love to know your name! Could you please tell me what I should call you? Just send me your first name. 😊`;
+      }
+      break;
+
+    case 'ai_conversation':
+      // Full AI conversation mode
+      try {
+        // Check if LLM is available
+        const healthCheck = await checkLLMHealth();
+        
+        if (healthCheck.isRunning && healthCheck.modelAvailable) {
+          // Get conversation context
+          const context = getConversationContext(phoneNumber);
+          
+          logWebhookData(`🤖 Generating AI response for ${enhancedUser.name || phoneNumber}`);
+          
+          // Generate AI response
+          const llmResponse = await generateContextualResponse(
+            userMessage,
+            enhancedUser.name,
+            enhancedUser.conversationStage,
+            context.recentHistory
+          );
+          
+          if (llmResponse.success && llmResponse.message) {
+            responseMessage = llmResponse.message;
+            logWebhookData(`✅ AI Response generated (${llmResponse.tokensUsed} tokens)`);
+          } else {
+            logWebhookData(`❌ AI Response failed: ${llmResponse.error}`);
+            responseMessage = getFallbackResponse(userMessage);
+          }
+        } else {
+          logWebhookData(`⚠️ LLM unavailable: ${healthCheck.error}`);
+          responseMessage = getFallbackResponse(userMessage);
+        }
+      } catch (error) {
+        logWebhookData(`💥 AI Error: ${error}`);
+        responseMessage = getFallbackResponse(userMessage);
+      }
+      break;
+
+    default:
+      responseMessage = "I'm not sure how to help with that right now. Could you try asking me something else? 🤔";
+  }
+
+  // Send the response
+  if (responseMessage) {
+    try {
+      const phoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID;
+      if (phoneNumberId) {
+        const result = await sendWhatsAppMessage(phoneNumber, responseMessage);
+        if (result) {
+          // Add bot response to conversation history
+          addToConversationHistory(phoneNumber, 'assistant', responseMessage);
+          logWebhookData(`📤 Response sent successfully to ${phoneNumber}`);
+        } else {
+          logWebhookData(`❌ Failed to send response to ${phoneNumber}`);
+        }
+      }
+    } catch (error) {
+      logWebhookData(`💥 Error sending response: ${error}`);
+    }
+  }
+
+  // Update the legacy user state for compatibility
+  updateUserState(phoneNumber, {});
+}
+
+  switch (enhancedUser.conversationStage) {
+    case "new":
+      // First time user - send welcome message and ask for name
+      logWebhookData(`🎉 New user detected: ${phoneNumber}`);
+      await sendWelcomeMessage(phoneNumber);
+      setAwaitingName(phoneNumber);
+      break;
+
+    case "awaiting_name":
+      // User has sent their name
+      if (userMessage.length > 0) {
+        logWebhookData(`📝 User provided name: "${userMessage}"`);
+        setUserName(phoneNumber, userMessage);
+        await sendPersonalizedGreeting(phoneNumber, userMessage);
+        updateUserState(phoneNumber, { conversationStage: "active" });
+      } else {
+        logWebhookData(`⚠️ Empty message received while awaiting name`);
+      }
+      break;
+
+    case "has_name":
+    case "active":
+      // Normal conversation - user already provided name
+      const userName = userState.name || contact?.profile?.name || "there";
+      logWebhookData(
+        `💭 Active conversation with ${userName}: "${userMessage}"`
+      );
+
+      // Here you can add your custom response logic
+      // For now, let's just acknowledge their message
+      updateUserState(phoneNumber, {});
+
+      // Example: Simple echo bot response
+      // await sendWhatsAppMessage(phoneNumber, `Thanks for your message, ${userName}! You said: "${userMessage}"`);
+      break;
+
+    default:
+      logWebhookData(
+        `❓ Unknown conversation stage: ${userState.conversationStage}`
+      );
+      updateUserState(phoneNumber, {});
+  }
+}
