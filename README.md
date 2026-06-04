@@ -26,7 +26,7 @@ A Next.js application designed specifically for handling WhatsApp Business API w
 
 ## Quick Start
 
-1. **Clone and Install**
+1. **Clone and install**
 
    ```bash
    git clone <your-repo>
@@ -34,30 +34,136 @@ A Next.js application designed specifically for handling WhatsApp Business API w
    npm install
    ```
 
-2. **Environment Setup**
-
-   ```bash
-   cp .env.example .env.local
-   ```
-
-3. **Configure Environment Variables**
-   Edit `.env.local`:
+2. **Create `.env.local`**
 
    ```env
    WHATSAPP_VERIFY_TOKEN=your_verify_token_here
-   WHATSAPP_WEBHOOK_SECRET=your_webhook_secret_here
+   WHATSAPP_WEBHOOK_SECRET=your_app_secret_here
    WHATSAPP_ACCESS_TOKEN=your_access_token_here
    WHATSAPP_PHONE_NUMBER_ID=your_phone_number_id_here
    ```
 
-4. **Start Development Server**
+3. **Start the app**
 
    ```bash
    npm run dev
    ```
 
-5. **Open Dashboard**
-   Visit [http://localhost:3000](http://localhost:3000) to view the webhook dashboard
+4. **Expose your local server with ngrok**
+
+   ```bash
+   ngrok http 3000
+   ```
+
+5. **Open the dashboard**
+   Visit [http://localhost:3000](http://localhost:3000)
+
+## Local Setup Guide
+
+This project is designed for local experimentation with:
+
+- **Next.js** handling webhook requests
+- **ngrok** exposing your local server to Meta
+- **WhatsApp Cloud API** sending and receiving messages
+- **Ollama** generating AI replies locally
+
+### 1. Install prerequisites
+
+- Node.js 20 or later
+- An ngrok account and installed ngrok CLI
+- An Ollama installation from [https://ollama.com](https://ollama.com)
+- A Meta developer app with WhatsApp enabled
+
+### 2. Set up Ollama
+
+Install and pull the model used by this app:
+
+```bash
+ollama pull qwen2.5:7b
+```
+
+Then verify Ollama is available:
+
+```bash
+ollama list
+```
+
+The app talks to Ollama locally at `http://localhost:11434` via [src/utils/llm-service.ts](src/utils/llm-service.ts).
+
+### 3. Configure environment variables
+
+Create or update `.env.local` in the project root.
+
+```env
+WHATSAPP_VERIFY_TOKEN=your_verify_token_here
+WHATSAPP_WEBHOOK_SECRET=your_app_secret_here
+WHATSAPP_ACCESS_TOKEN=your_access_token_here
+WHATSAPP_PHONE_NUMBER_ID=your_phone_number_id_here
+```
+
+Where each value comes from:
+
+- **`WHATSAPP_VERIFY_TOKEN`**: you choose this value yourself. It can be any strong random string. The exact same value must also be entered in the Meta Developer Portal webhook configuration.
+- **`WHATSAPP_WEBHOOK_SECRET`**: use your Meta app's **App Secret** from **App Settings -> Basic**.
+- **`WHATSAPP_ACCESS_TOKEN`**: from **WhatsApp -> API Setup** in the Meta Developer Portal.
+- **`WHATSAPP_PHONE_NUMBER_ID`**: from **WhatsApp -> API Setup** in the Meta Developer Portal.
+
+Do not commit `.env.local` to source control.
+
+### 4. Start the local services
+
+In one terminal:
+
+```bash
+npm run dev
+```
+
+In another terminal:
+
+```bash
+ngrok http 3000
+```
+
+Copy the generated HTTPS forwarding URL from ngrok.
+
+### 5. Configure the webhook in Meta
+
+In the Meta Developer Portal:
+
+1. Open your app.
+2. Go to **WhatsApp -> Configuration -> Webhook**.
+3. Set the callback URL to:
+
+   ```text
+   https://your-ngrok-url.ngrok-free.app/api/webhook
+   ```
+
+4. Set the verify token to the exact value from `WHATSAPP_VERIFY_TOKEN`.
+5. Click **Verify and Save**.
+6. Subscribe to the `messages` field.
+
+### 6. Test the full flow
+
+1. Send a WhatsApp message to the configured test number.
+2. Meta sends the webhook event to your ngrok URL.
+3. ngrok forwards it to `POST /api/webhook`.
+4. The app validates the webhook, loads user state, and generates a reply.
+5. The app sends the reply back through the WhatsApp Cloud API.
+
+## AI Integration
+
+The AI reply path is:
+
+- [src/app/api/webhook/route.ts](src/app/api/webhook/route.ts) receives the webhook
+- [src/utils/whatsapp-ai.ts](src/utils/whatsapp-ai.ts) builds the response request
+- [src/utils/llm-service.ts](src/utils/llm-service.ts) calls Ollama
+- [src/utils/whatsapp-api.ts](src/utils/whatsapp-api.ts) sends the final reply back to WhatsApp
+
+If Ollama is not running or the model is unavailable, the app falls back to simple non-AI responses.
+
+You can check the AI health endpoint here once the app is running:
+
+- `GET /api/llm-health`
 
 ## WhatsApp Configuration
 
@@ -65,7 +171,7 @@ A Next.js application designed specifically for handling WhatsApp Business API w
 
 Set your webhook URL in the WhatsApp Business API configuration:
 
-- **Webhook URL**: `https://your-domain.com/api/webhook`
+- **Webhook URL**: `https://your-domain.com/api/webhook` or your ngrok URL during local development
 - **Verify Token**: Use the same value as `WHATSAPP_VERIFY_TOKEN`
 
 ### 2. Webhook Subscription
@@ -179,20 +285,26 @@ The dashboard at `/` provides:
 
 ### Common Issues
 
-1. **Webhook Verification Failed**
+1. **Webhook verification failed**
+   - Check `WHATSAPP_VERIFY_TOKEN` matches the value entered in Meta exactly
+   - Ensure the callback URL points to your current ngrok URL
+   - Make sure your local dev server is running on port 3000
 
-   - Check `WHATSAPP_VERIFY_TOKEN` matches WhatsApp configuration
-   - Ensure webhook URL is publicly accessible
+2. **Signature verification failed**
+   - Verify `WHATSAPP_WEBHOOK_SECRET` matches your Meta app's App Secret
+   - For local testing, if no secret is configured, the app skips signature validation
 
-2. **Signature Verification Failed**
+3. **Messages not received**
+   - Confirm the webhook subscription includes `messages`
+   - Check the ngrok tunnel is still running and the URL has not changed
+   - Check server logs for webhook validation or parsing errors
+   - Verify your WhatsApp test number is correctly configured in Meta
 
-   - Verify `WHATSAPP_WEBHOOK_SECRET` is correct
-   - Check webhook secret in WhatsApp Business API settings
-
-3. **Messages Not Received**
-   - Confirm webhook subscription includes 'messages' field
-   - Check server logs for errors
-   - Verify phone number permissions
+4. **AI replies not working**
+   - Check Ollama is installed and running
+   - Run `ollama list` and confirm `qwen2.5:7b` is present
+   - Test `GET /api/llm-health`
+   - If Ollama is unavailable, the app should still return fallback responses
 
 ### Debugging
 

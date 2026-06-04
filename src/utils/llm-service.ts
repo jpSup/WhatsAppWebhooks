@@ -3,6 +3,8 @@
 export interface LLMConfig {
   model: string;
   temperature: number;
+  top_p: number;
+  top_k: number;
   maxTokens: number;
   systemPrompt: string;
 }
@@ -20,8 +22,10 @@ export interface LLMResponse {
 }
 
 const DEFAULT_CONFIG: LLMConfig = {
-  model: "qwen2.5:7b",
-  temperature: 0.7,
+  model: "gemma4:latest",
+  temperature: 1.0,
+  top_p: 0.95,
+  top_k: 64,
   maxTokens: 150, // Keep responses concise for WhatsApp
   systemPrompt: `You are a helpful WhatsApp assistant. Keep responses:
 - Short and conversational (1-3 sentences)
@@ -37,7 +41,7 @@ const DEFAULT_CONFIG: LLMConfig = {
 export async function generateLLMResponse(
   userMessage: string,
   conversationHistory: ChatMessage[] = [],
-  config: Partial<LLMConfig> = {}
+  config: Partial<LLMConfig> = {},
 ): Promise<LLMResponse> {
   try {
     const llmConfig = { ...DEFAULT_CONFIG, ...config };
@@ -120,7 +124,7 @@ export async function generateContextualResponse(
   userMessage: string,
   userName?: string,
   conversationStage?: string,
-  conversationHistory: ChatMessage[] = []
+  conversationHistory: ChatMessage[] = [],
 ): Promise<LLMResponse> {
   // Build enhanced system prompt with context
   let contextPrompt = DEFAULT_CONFIG.systemPrompt;
@@ -164,7 +168,7 @@ export async function checkLLMHealth(): Promise<{
     const models = data.models || [];
     const hasQwen = models.some(
       (model: any) =>
-        model.name?.includes("qwen2.5:7b") || model.name?.includes("qwen2.5")
+        model.name?.includes("qwen2.5:7b") || model.name?.includes("qwen2.5"),
     );
 
     return {

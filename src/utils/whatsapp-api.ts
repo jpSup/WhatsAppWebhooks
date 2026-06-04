@@ -1,6 +1,6 @@
 // WhatsApp Business API helper functions
 
-const WHATSAPP_API_URL = "https://graph.facebook.com/v18.0";
+const WHATSAPP_API_URL = "https://graph.facebook.com/v21.0";
 
 export interface SendMessageOptions {
   to: string;
@@ -33,7 +33,7 @@ export interface WhatsAppAPIResponse {
  */
 export async function sendWhatsAppMessage(
   to: string,
-  message: string
+  message: string,
 ): Promise<WhatsAppAPIResponse | null> {
   try {
     // Read environment variables dynamically to get fresh values
@@ -48,7 +48,7 @@ export async function sendWhatsAppMessage(
 
     if (!WHATSAPP_ACCESS_TOKEN || !WHATSAPP_PHONE_NUMBER_ID) {
       console.log(
-        "⚠️ WhatsApp credentials not configured - SIMULATING message send"
+        "⚠️ WhatsApp credentials not configured - SIMULATING message send",
       );
       console.log(`📤 SIMULATED: Would send to ${to}: ${message}`);
       return {
@@ -80,7 +80,7 @@ export async function sendWhatsAppMessage(
           messaging_product: "whatsapp",
           ...messageData,
         }),
-      }
+      },
     );
 
     if (!response.ok) {
@@ -90,7 +90,7 @@ export async function sendWhatsAppMessage(
       // In development, simulate success for permissions errors
       if (process.env.NODE_ENV === "development" && response.status === 400) {
         console.log(
-          "🔧 Development mode: Simulating successful message send due to API error"
+          "🔧 Development mode: Simulating successful message send due to API error",
         );
         return {
           messaging_product: "whatsapp",
@@ -128,7 +128,7 @@ I'm here to help you get started. To provide you with personalized assistance, c
  */
 export async function sendPersonalizedGreeting(
   to: string,
-  name: string
+  name: string,
 ): Promise<boolean> {
   const greetingText = `Hi ${name}! 🎉 
 
@@ -157,7 +157,7 @@ export async function getBusinessProfile() {
         headers: {
           Authorization: `Bearer ${WHATSAPP_ACCESS_TOKEN}`,
         },
-      }
+      },
     );
 
     if (response.ok) {
